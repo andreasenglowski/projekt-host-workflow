@@ -1,0 +1,214 @@
+# Zentraler Workflow der IT fuer den Projekt-Host (Schnittstellenvertrag 0.2).
+#
+# Projekt-Repos rufen diese Datei ueber die Commit-Kennung auf, nie ueber einen Tag oder Zweig:
+#   uses: <konto>/projekt-host-workflow/.github/workflows/veroeffentlichen.yml@<40 Zeichen>
+# Der Host nimmt nur Laeufe aus freigegebenen Kennungen an (job_workflow_sha im Ausweis).
+#
+# Keine Geheimnisse: Der Lauf weist sich mit dem OIDC-Ausweis von GitHub aus (gueltig 300 Sekunden).
+# Keine Actions von Dritten: nur das Auschecken von GitHub, ueber die Commit-Kennung verankert.
+# Das Skript unten ist eine Kopie von client/veroeffentlichen.py (tests/test_einbettung.py haelt beide gleich).
+name: Projekt-Host
+
+on:
+  workflow_call:
+    inputs:
+      host:
+        description: Adresse des Hosts. Erlaubt sind nur projekte.triqbriq.de und projekte-dev.triqbriq.de.
+        type: string
+        default: https://projekte.triqbriq.de
+    outputs:
+      adresse:
+        description: Adresse der veroeffentlichten Seite
+        value: ${{ jobs.veroeffentlichen.outputs.adresse }}
+
+permissions: {}
+
+concurrency:
+  group: projekt-host-${{ github.repository_id }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  veroeffentlichen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      adresse: ${{ steps.host.outputs.adresse }}
+    steps:
+      - name: Auschecken
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: An den Projekt-Host schicken
+        id: host
+        env:
+          PROJEKT_HOST: ${{ inputs.host }}
+        run: |
+          python3 - <<'PROJEKT_HOST_SKRIPT'
+          """Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.2, Abschnitt 3).
+
+          Laeuft im zentralen Workflow der IT. Nur Standardbibliothek, keine Geheimnisse: Der Lauf weist sich mit dem
+          OIDC-Ausweis von GitHub aus. Dieselbe Datei steht eingebettet in .github/workflows/veroeffentlichen.yml
+          (ein Test haelt beide gleich).
+          """
+          import concurrent.futures
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          ERLAUBTE_HOSTS = ("https://projekte.triqbriq.de", "https://projekte-dev.triqbriq.de")
+          PARALLEL = 8
+
+
+          def anfrage(methode, adresse, token=None, json_rumpf=None, daten=None, zeit=120):
+              kopf = {"User-Agent": "projekt-host-workflow"}
+              if token:
+                  kopf["Authorization"] = "Bearer " + token
+              if json_rumpf is not None:
+                  daten = json.dumps(json_rumpf).encode()
+                  kopf["Content-Type"] = "application/json"
+              elif daten is not None:
+                  kopf["Content-Type"] = "application/octet-stream"
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(adresse, data=daten, method=methode, headers=kopf), timeout=zeit) as a:
+                      return a.status, json.loads(a.read() or b"{}")
+              except urllib.error.HTTPError as e:
+                  roh = e.read()
+                  try:
+                      return e.code, json.loads(roh)
+                  except ValueError:
+                      return e.code, {"meldung": roh[:300].decode("utf-8", "replace")}
+
+
+          def dateiliste(ordner):
+              aus = subprocess.run(["git", "-C", ordner, "ls-files", "-z"], capture_output=True, check=True).stdout.decode("utf-8")
+              liste = []
+              for pfad in sorted(p for p in aus.split("\0") if p):
+                  voll = os.path.join(ordner, pfad)
+                  if not os.path.isfile(voll) or os.path.islink(voll):
+                      continue
+                  summe = hashlib.sha256()
+                  with open(voll, "rb") as f:
+                      for stueck in iter(lambda: f.read(1 << 20), b""):
+                          summe.update(stueck)
+                  liste.append({"pfad": pfad, "sha256": summe.hexdigest(), "groesse": os.path.getsize(voll)})
+              return liste
+
+
+          def ausweis(host):
+              adresse, token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+              if not adresse or not token:
+                  raise SystemExit("Kein OIDC-Ausweis verfuegbar. Der aufrufende Workflow braucht 'permissions: id-token: write'.")
+              trenner = "&" if "?" in adresse else "?"
+              status, antwort = anfrage("GET", adresse + trenner + "audience=" + urllib.parse.quote(host, safe=""), token=token)
+              if status != 200 or not antwort.get("value"):
+                  raise SystemExit(f"GitHub hat keinen Ausweis ausgestellt (Status {status}).")
+              return antwort["value"]
+
+
+          def befunde(titel, liste):
+              if not liste:
+                  return []
+              zeilen = [f"\n**{titel}**\n"]
+              for b in liste:
+                  if isinstance(b, dict):
+                      ort = " ".join(x for x in (b.get("datei", ""), b.get("stelle", "")) if x)
+                      zeilen.append(f"- `{b.get('regel', '')}` {ort + ': ' if ort else ''}{b.get('meldung', '')}")
+                  else:
+                      zeilen.append(f"- {b}")
+              return zeilen
+
+
+          def bericht(zeilen):
+              text = "\n".join(zeilen) + "\n"
+              print(text)
+              ziel = os.environ.get("GITHUB_STEP_SUMMARY")
+              if ziel:
+                  with open(ziel, "a", encoding="utf-8") as f:
+                      f.write(text)
+
+
+          def hochladen(host, upload, token, ordner, pfad):
+              with open(os.path.join(ordner, pfad), "rb") as f:
+                  daten = f.read()
+              adresse = f"{host}/_host/v1/upload/{upload}/datei?pfad={urllib.parse.quote(pfad, safe='')}"
+              letzter = None
+              for versuch in range(3):
+                  try:
+                      status, antwort = anfrage("PUT", adresse, token=token, daten=daten, zeit=600)
+                  except OSError as e:
+                      status, antwort = 0, {"meldung": type(e).__name__}
+                  if status == 200:
+                      return None
+                  letzter = f"{pfad}: Status {status} {antwort.get('meldung', '')}"
+                  if 400 <= status < 500 and status != 429:
+                      break
+                  time.sleep(2 * (versuch + 1))
+              return letzter
+
+
+          def main():
+              host = (os.environ.get("PROJEKT_HOST") or ERLAUBTE_HOSTS[0]).rstrip("/")
+              if host not in ERLAUBTE_HOSTS and os.environ.get("PROJEKT_HOST_LOKAL") != host:
+                  raise SystemExit(f"Unbekannter Host {host}. Erlaubt: {', '.join(ERLAUBTE_HOSTS)}")
+              ordner = os.environ.get("GITHUB_WORKSPACE") or "."
+              start = time.time()
+
+              projekt = None
+              datei = os.path.join(ordner, "projekt.json")
+              if os.path.isfile(datei):
+                  try:
+                      with open(datei, encoding="utf-8") as f:
+                          projekt = json.load(f)
+                  except ValueError as e:
+                      bericht(["## Nicht veroeffentlicht", f"`projekt.json` ist kein gueltiges JSON: {e}"])
+                      return 1
+              dateien = dateiliste(ordner)
+
+              status, a = anfrage("POST", host + "/_host/v1/anmelden", token=ausweis(host), json_rumpf={"projekt": projekt, "dateien": dateien})
+              if a.get("spur") == "anwendung":
+                  bericht(["## Als Anwendung erkannt", a.get("meldung", "")])
+                  return 0
+              if status != 200:
+                  bericht(["## Nicht veroeffentlicht", a.get("meldung", f"Der Host antwortet mit Status {status}."),
+                           *befunde("Fehler", a.get("fehler")), *befunde("Hinweise", a.get("hinweise"))])
+                  return 1
+
+              fehlend = a.get("fehlend", [])
+              with concurrent.futures.ThreadPoolExecutor(PARALLEL) as pool:
+                  fehler = [f for f in pool.map(lambda p: hochladen(host, a["upload"], a["upload_token"], ordner, p), fehlend) if f]
+              if fehler:
+                  bericht(["## Nicht veroeffentlicht", "Das Hochladen ist fehlgeschlagen:", *[f"- {f}" for f in fehler[:20]]])
+                  return 1
+
+              status, e = anfrage("POST", f"{host}/_host/v1/upload/{a['upload']}/abschluss", token=a["upload_token"], zeit=300)
+              dauer = f"{len(dateien)} Dateien, {len(fehlend)} hochgeladen, {time.time() - start:.0f} Sekunden"
+              if status == 200 and e.get("veroeffentlicht"):
+                  zeilen = ["## Veroeffentlicht", f"Adresse: {e.get('adresse')}", "",
+                            f"Zugang gewuenscht: `{e.get('zugang_gewuenscht')}`, wirksam: `{e.get('zugang_wirksam')}`"]
+                  if e.get("freigabe_offen"):
+                      zeilen.append("Die Freigabe durch die IT ist noch offen. Bis dahin ist die Seite nur intern erreichbar.")
+                  if e.get("meldung"):
+                      zeilen.append(e["meldung"])
+                  bericht(zeilen + befunde("Hinweise", e.get("hinweise")) + ["", dauer])
+                  ausgabe = os.environ.get("GITHUB_OUTPUT")
+                  if ausgabe:
+                      with open(ausgabe, "a", encoding="utf-8") as f:
+                          f.write(f"adresse={e.get('adresse')}\n")
+                  return 0
+              bericht(["## Nicht veroeffentlicht", e.get("meldung", f"Der Host antwortet mit Status {status}."),
+                       *befunde("Fehler", e.get("fehler")), *befunde("Hinweise", e.get("hinweise")), "", dauer])
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PROJEKT_HOST_SKRIPT
