@@ -1,4 +1,4 @@
-# Zentraler Workflow der IT fuer den Projekt-Host (Schnittstellenvertrag 0.2).
+# Zentraler Workflow der IT fuer den Projekt-Host (Schnittstellenvertrag 0.4).
 #
 # Projekt-Repos rufen diese Datei ueber die Commit-Kennung auf, nie ueber einen Tag oder Zweig:
 #   uses: <konto>/projekt-host-workflow/.github/workflows/veroeffentlichen.yml@<40 Zeichen>
@@ -47,7 +47,7 @@ jobs:
           PROJEKT_HOST: ${{ inputs.host }}
         run: |
           python3 - <<'PROJEKT_HOST_SKRIPT'
-          """Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.2, Abschnitt 3).
+          """Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.4, Abschnitt 3).
 
           Laeuft im zentralen Workflow der IT. Nur Standardbibliothek, keine Geheimnisse: Der Lauf weist sich mit dem
           OIDC-Ausweis von GitHub aus. Dieselbe Datei steht eingebettet in .github/workflows/veroeffentlichen.yml

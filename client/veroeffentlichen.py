@@ -1,4 +1,4 @@
-"""Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.2, Abschnitt 3).
+"""Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.4, Abschnitt 3).
 
 Laeuft im zentralen Workflow der IT. Nur Standardbibliothek, keine Geheimnisse: Der Lauf weist sich mit dem
 OIDC-Ausweis von GitHub aus. Dieselbe Datei steht eingebettet in .github/workflows/veroeffentlichen.yml
