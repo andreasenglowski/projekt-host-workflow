@@ -1,11 +1,16 @@
-# Zentraler Workflow der IT fuer den Projekt-Host (Schnittstellenvertrag 0.2).
+# Zentraler Workflow der IT fuer den Projekt-Host (Schnittstellenvertrag 0.8, Abschnitt 3).
 #
 # Projekt-Repos rufen diese Datei ueber die Commit-Kennung auf, nie ueber einen Tag oder Zweig:
 #   uses: <konto>/projekt-host-workflow/.github/workflows/veroeffentlichen.yml@<40 Zeichen>
-# Der Host nimmt nur Laeufe aus freigegebenen Kennungen an (job_workflow_sha im Ausweis).
+# Der Host nimmt nur Laeufe aus freigegebenen Kennungen an (job_workflow_sha im Ausweis) und lehnt einen Aufruf
+# ueber @main oder einen Tag mit eigener Meldung ab (workflow_schreibweise), auch wenn der Commit derselbe ist.
+# Ausloeser im aufrufenden Repo: nur push und workflow_dispatch, nur Zweige. main wird live, jeder andere Zweig
+# wird eine Vorschau fuer Verwalter.
 #
 # Keine Geheimnisse: Der Lauf weist sich mit dem OIDC-Ausweis von GitHub aus (gueltig 300 Sekunden).
 # Keine Actions von Dritten: nur das Auschecken von GitHub, ueber die Commit-Kennung verankert.
+# Kein Code aus dem Repo: Das Skript laeuft mit `python3 -I` aus einem neutralen Ordner des Runners, der Ordner des
+# ausgecheckten Repos kommt nur als Argument (Sicherheitscheck 03.12.2026, Befund 3; tests/test_isolation.py).
 # Das Skript unten ist eine Kopie von client/veroeffentlichen.py (tests/test_einbettung.py haelt beide gleich).
 name: Projekt-Host
 
@@ -46,12 +51,24 @@ jobs:
         env:
           PROJEKT_HOST: ${{ inputs.host }}
         run: |
-          python3 - <<'PROJEKT_HOST_SKRIPT'
-          """Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.2, Abschnitt 3).
+          set -eu
+          repo="$GITHUB_WORKSPACE"
+          cd "$RUNNER_TEMP"
+          python3 -I - "$repo" <<'PROJEKT_HOST_SKRIPT'
+          """Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.8, Abschnitt 3).
+
+              python3 -I veroeffentlichen.py <ordner des ausgecheckten Repos>
 
           Laeuft im zentralen Workflow der IT. Nur Standardbibliothek, keine Geheimnisse: Der Lauf weist sich mit dem
           OIDC-Ausweis von GitHub aus. Dieselbe Datei steht eingebettet in .github/workflows/veroeffentlichen.yml
           (ein Test haelt beide gleich).
+
+          Aus dem Repo wird nichts ausgefuehrt und nichts als Code geladen (Sicherheitscheck 03.12.2026, Befund 3): Der
+          Workflow startet das Skript mit `python3 -I` aus einem neutralen Ordner, der Ordner des Repos kommt nur als
+          Argument. Eine `json.py` oder ein Ordner `urllib/` im Repo wuerde sonst statt der Standardbibliothek geladen, in
+          einem Lauf, der den Ausweis anfordern darf. Das Skript prueft das beim Start selbst und bricht sonst ab.
+          Dateien des Repos werden nur gelesen: Dateiliste ueber `git ls-files`, Inhalte als Bytes, `projekt.json` als JSON.
+          Verweise (Symlinks) werden uebersprungen.
           """
           import concurrent.futures
           import hashlib
@@ -155,16 +172,36 @@ jobs:
               return letzter
 
 
+          def nichts_aus_dem_repo(ordner):
+              """Bricht ab, wenn Python Module aus dem Ordner des Repos laden koennte oder schon geladen hat."""
+              repo = os.path.realpath(ordner)
+
+              def darin(pfad):
+                  echt = os.path.realpath(pfad or os.getcwd())
+                  return echt == repo or echt.startswith(repo + os.sep)
+
+              if not sys.flags.isolated:
+                  raise SystemExit("Dieses Skript laeuft nur mit 'python3 -I' (kein Code aus dem Repo, Sicherheitscheck Befund 3).")
+              if darin(os.getcwd()) or any(darin(p) for p in sys.path):
+                  raise SystemExit("Der Ordner des Repos darf weder Arbeitsordner noch Suchpfad von Python sein.")
+              geladen = sorted(n for n, m in list(sys.modules.items()) if getattr(m, "__file__", None) and darin(m.__file__))
+              if geladen:
+                  raise SystemExit("Module aus dem Repo geladen: " + ", ".join(geladen[:5]))
+
+
           def main():
               host = (os.environ.get("PROJEKT_HOST") or ERLAUBTE_HOSTS[0]).rstrip("/")
               if host not in ERLAUBTE_HOSTS and os.environ.get("PROJEKT_HOST_LOKAL") != host:
                   raise SystemExit(f"Unbekannter Host {host}. Erlaubt: {', '.join(ERLAUBTE_HOSTS)}")
-              ordner = os.environ.get("GITHUB_WORKSPACE") or "."
+              if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
+                  raise SystemExit("Aufruf: python3 -I veroeffentlichen.py <ordner des ausgecheckten Repos>")
+              ordner = os.path.realpath(sys.argv[1])
+              nichts_aus_dem_repo(ordner)
               start = time.time()
 
               projekt = None
               datei = os.path.join(ordner, "projekt.json")
-              if os.path.isfile(datei):
+              if os.path.isfile(datei) and not os.path.islink(datei):
                   try:
                       with open(datei, encoding="utf-8") as f:
                           projekt = json.load(f)

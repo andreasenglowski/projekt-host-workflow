@@ -9,7 +9,7 @@ YML = (WURZEL / ".github/workflows/veroeffentlichen.yml").read_text(encoding="ut
 
 class Einbettung(unittest.TestCase):
     def test_skript_gleich(self):
-        m = re.search(r"python3 - <<'PROJEKT_HOST_SKRIPT'\n(.*?)\n {10}PROJEKT_HOST_SKRIPT\n", YML, re.S)
+        m = re.search(r"python3 -I - \S+ <<'PROJEKT_HOST_SKRIPT'\n(.*?)\n {10}PROJEKT_HOST_SKRIPT\n", YML, re.S)
         self.assertIsNotNone(m)
         eingebettet = "\n".join(z[10:] if z.strip() else "" for z in m.group(1).split("\n")) + "\n"
         self.assertEqual(eingebettet, (WURZEL / "client/veroeffentlichen.py").read_text(encoding="utf-8"))
