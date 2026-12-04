@@ -1,8 +1,17 @@
-"""Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.2, Abschnitt 3).
+"""Schickt den ausgecheckten Stand an den Projekt-Host (Schnittstellenvertrag 0.8, Abschnitt 3).
+
+    python3 -I veroeffentlichen.py <ordner des ausgecheckten Repos>
 
 Laeuft im zentralen Workflow der IT. Nur Standardbibliothek, keine Geheimnisse: Der Lauf weist sich mit dem
 OIDC-Ausweis von GitHub aus. Dieselbe Datei steht eingebettet in .github/workflows/veroeffentlichen.yml
 (ein Test haelt beide gleich).
+
+Aus dem Repo wird nichts ausgefuehrt und nichts als Code geladen (Sicherheitscheck 03.12.2026, Befund 3): Der
+Workflow startet das Skript mit `python3 -I` aus einem neutralen Ordner, der Ordner des Repos kommt nur als
+Argument. Eine `json.py` oder ein Ordner `urllib/` im Repo wuerde sonst statt der Standardbibliothek geladen, in
+einem Lauf, der den Ausweis anfordern darf. Das Skript prueft das beim Start selbst und bricht sonst ab.
+Dateien des Repos werden nur gelesen: Dateiliste ueber `git ls-files`, Inhalte als Bytes, `projekt.json` als JSON.
+Verweise (Symlinks) werden uebersprungen.
 """
 import concurrent.futures
 import hashlib
@@ -106,16 +115,36 @@ def hochladen(host, upload, token, ordner, pfad):
     return letzter
 
 
+def nichts_aus_dem_repo(ordner):
+    """Bricht ab, wenn Python Module aus dem Ordner des Repos laden koennte oder schon geladen hat."""
+    repo = os.path.realpath(ordner)
+
+    def darin(pfad):
+        echt = os.path.realpath(pfad or os.getcwd())
+        return echt == repo or echt.startswith(repo + os.sep)
+
+    if not sys.flags.isolated:
+        raise SystemExit("Dieses Skript laeuft nur mit 'python3 -I' (kein Code aus dem Repo, Sicherheitscheck Befund 3).")
+    if darin(os.getcwd()) or any(darin(p) for p in sys.path):
+        raise SystemExit("Der Ordner des Repos darf weder Arbeitsordner noch Suchpfad von Python sein.")
+    geladen = sorted(n for n, m in list(sys.modules.items()) if getattr(m, "__file__", None) and darin(m.__file__))
+    if geladen:
+        raise SystemExit("Module aus dem Repo geladen: " + ", ".join(geladen[:5]))
+
+
 def main():
     host = (os.environ.get("PROJEKT_HOST") or ERLAUBTE_HOSTS[0]).rstrip("/")
     if host not in ERLAUBTE_HOSTS and os.environ.get("PROJEKT_HOST_LOKAL") != host:
         raise SystemExit(f"Unbekannter Host {host}. Erlaubt: {', '.join(ERLAUBTE_HOSTS)}")
-    ordner = os.environ.get("GITHUB_WORKSPACE") or "."
+    if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
+        raise SystemExit("Aufruf: python3 -I veroeffentlichen.py <ordner des ausgecheckten Repos>")
+    ordner = os.path.realpath(sys.argv[1])
+    nichts_aus_dem_repo(ordner)
     start = time.time()
 
     projekt = None
     datei = os.path.join(ordner, "projekt.json")
-    if os.path.isfile(datei):
+    if os.path.isfile(datei) and not os.path.islink(datei):
         try:
             with open(datei, encoding="utf-8") as f:
                 projekt = json.load(f)
